@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+"""Mine a repository for the knowledge it already paid for.
+
+WHY THIS IS CODE AND NOT A PROMPT. A skill that says «look through the git log
+for lessons» burns a large context on grep and gets a different answer every
+time. This produces a deterministic report — the same repository gives the same
+candidates — and the model reasons over the report instead of over the log. It
+is also fast enough to run on a repository with fifty thousand commits.
+
+WHAT IT LOOKS FOR, AND WHY THAT AND NOT STRUCTURE. Anyone can see that tests
+live in `tests/`; the model can see it too, and a skill that says so is noise.
+What the model cannot see is which approach was tried and abandoned, and at what
+cost. That knowledge exists in exactly four places, and all four are mechanical:
+
+  1. REVERTS — a revert is a recorded mistake, with its own explanation.
+  2. LONG COMMIT MESSAGES — a body of more than a few lines means somebody
+     thought the reasoning was worth writing down. That is the definition of the
+     thing worth carrying into a skill.
+  3. COMMENTS THAT ARGUE — «instead of», «was tried», «does not work»,
+     «measured», «cost us». A comment explaining WHY the obvious alternative is
+     wrong is scar tissue by construction; a comment explaining what the line
+     does is not.
+  4. FIX-AFTER-FIX — a file whose history is mostly `fix:` is a file that keeps
+     biting. Its recurring subject is the trap.
+
+And separately, the LOOPS: CI configs, Makefile targets, script entries. Those
+are not lessons, they are what the project actually does — the skeleton a skill
+hangs on.
+
+    hindsight-mine [--repo PATH] [--since REV] [--limit N] [--json]
+"""
+
+import argparse
+import collections
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+# Words that mark a comment as an ARGUMENT rather than a description. Tuned to
+# be narrow: «because» and «note» match half of every codebase and were removed
+# after they buried the real hits.
+ARGUING = re.compile(
+    r"(?i)\b("
+    r"instead of|rather than|was tried|we tried|used to|turned out|"
+    r"does not work|doesn't work|is wrong|the wrong|breaks|broke|"
+    r"measured|cost us|costs?\b.{0,20}\b(recall|precision|points?|pp)|"
+    r"deliberately|on purpose|never |must not|do not |don't )"
+)
+
+# A commit whose SUBJECT says it is repairing something. Conventional-commit
+# prefixes plus the plain-English forms, because most repositories mix them.
+REPAIRING = re.compile(r"(?i)^(fix|revert|hotfix|bug|regress|patch)\b|^(fix|revert)[(:]")
+
+# Where the loops live. Order matters only for reporting.
+LOOP_FILES = [
+    ".github/workflows", ".gitlab-ci.yml", "Makefile", "justfile", "Taskfile.yml",
+    "package.json", "pyproject.toml", "Cargo.toml", "composer.json", "Rakefile",
+]
+
+# Files that are already instructions to an agent. If they exist, the rules in
+# them are the single highest-value input there is — somebody already decided
+# they were worth writing, and a generated skill must not contradict them.
+AGENT_FILES = [
+    "CLAUDE.md", "AGENTS.md", "CONVENTIONS.md", ".cursorrules",
+    ".cursor/rules", ".github/copilot-instructions.md", "GEMINI.md",
+]
+
+# Пути, чьи комментарии — уроки чужого проекта. Вендоренное и собранное.
+GENERATED = re.compile(
+    r"(^|/)(vendor|node_modules|dist|build|third_party|\.venv|venv)/|"
+    r"\.(min|bundle|generated)\.|(^|/)_?generated")
+
+SOURCE_SUFFIXES = {
+    ".py", ".js", ".ts", ".tsx", ".jsx", ".go", ".rs", ".rb", ".java", ".kt",
+    ".c", ".h", ".cpp", ".hpp", ".cs", ".php", ".swift", ".scala", ".sh",
+}
+
+
+def git(repo: Path, *args: str) -> str:
+    result = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True, text=True, check=False,
+    )
+    if result.returncode != 0:
+        return ""
+    return result.stdout
+
+
+def commits(repo: Path, since: str | None, limit: int) -> list[dict]:
+    """Full messages, not one-liners.
+
+    `--oneline` is the tempting shape and it throws away the entire point: the
+    subject is a label, the BODY is the reasoning. A repository whose bodies are
+    empty tells us something too — that this source will yield nothing and the
+    comments will have to carry the report.
+    """
+    sep = "\x1e"
+    fields = "\x1f".join(["%H", "%an", "%aI", "%s", "%b"])
+    args = ["log", f"--pretty=format:{fields}{sep}", f"-n{limit}", "--no-merges"]
+    if since:
+        args.append(f"{since}..HEAD")
+    out = git(repo, *args)
+    result = []
+    for block in out.split(sep):
+        if not block.strip():
+            continue
+        parts = block.strip("\n").split("\x1f")
+        if len(parts) < 5:
+            continue
+        sha, author, date, subject, body = parts[:5]
+        result.append({
+            "sha": sha[:12], "author": author, "date": date[:10],
+            "subject": subject, "body": body.strip(),
+            "body_lines": len([l for l in body.splitlines() if l.strip()]),
+        })
+    return result
+
+
+def reverts(rows: list[dict]) -> list[dict]:
+    """A revert is a mistake somebody wrote down."""
+    return [
+        {"sha": c["sha"], "date": c["date"], "subject": c["subject"],
+         "why": c["body"][:600]}
+        for c in rows
+        if c["subject"].lower().startswith("revert") or "\nThis reverts commit" in c["body"]
+    ]
+
+
+def explained(rows: list[dict], min_lines: int) -> list[dict]:
+    """Commits whose author thought the reasoning was worth writing.
+
+    The threshold is a knob and not a truth: a repository of one-line commits
+    needs it at 2, one whose commits carry full reasoning needs 8 or the report
+    is the whole
+    log. `--json` consumers should re-run with a different value rather than
+    trust this default.
+    """
+    return [
+        {"sha": c["sha"], "date": c["date"], "subject": c["subject"],
+         "lines": c["body_lines"], "body": c["body"][:1200]}
+        for c in rows if c["body_lines"] >= min_lines
+    ]
+
+
+def repeat_offenders(repo: Path, rows: list[dict], limit: int) -> list[dict]:
+    """Files whose history is mostly repair.
+
+    A ratio, not a count: a file touched two hundred times with twenty fixes is
+    healthy, and one touched five times with four fixes is a trap. Files under
+    four touches are excluded — with three commits any ratio is noise.
+    """
+    touched: dict[str, list[str]] = collections.defaultdict(list)
+    for c in rows:
+        files = git(repo, "show", "--name-only", "--pretty=format:", c["sha"]).split()
+        for f in files:
+            if Path(f).suffix in SOURCE_SUFFIXES:
+                touched[f].append(c["subject"])
+    out = []
+    for path, subjects in touched.items():
+        if len(subjects) < 4:
+            continue
+        fixes = [s for s in subjects if REPAIRING.search(s)]
+        if len(fixes) / len(subjects) < 0.5:
+            continue
+        out.append({"path": path, "touches": len(subjects), "repairs": len(fixes),
+                    "subjects": fixes[:6]})
+    return sorted(out, key=lambda r: -r["repairs"])[:limit]
+
+
+def arguing_comments(repo: Path, limit: int) -> list[dict]:
+    """Comments that argue against an alternative.
+
+    Read from the WORKING TREE, not from history: a comment that survived to
+    today is one that is still true, and one deleted three years ago is a lesson
+    the repository already unlearned.
+    """
+    files = [f for f in git(repo, "ls-files").splitlines()
+             if Path(f).suffix in SOURCE_SUFFIXES and not GENERATED.search(f)]
+    out = []
+    for rel in files:
+        path = repo / rel
+        try:
+            lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except OSError:
+            continue
+        # Сгенерированный файл честно говорит об этом в шапке, и его
+        # комментарии — уроки чужого проекта, а не нашего.
+        if lines and re.search(r"(?i)\b(generated|do not edit|auto-generated)\b",
+                               "\n".join(lines[:3])):
+            continue
+        for i, line in enumerate(lines):
+            stripped = line.strip()
+            if not stripped.startswith(("#", "//", "*", "/*", "--")):
+                continue
+            if not ARGUING.search(stripped):
+                continue
+            # The neighbourhood, because a one-line hit is rarely the whole
+            # argument — and the argument is the part worth carrying.
+            start, end = max(0, i - 2), min(len(lines), i + 6)
+            block = "\n".join(l.rstrip() for l in lines[start:end])
+            out.append({"path": rel, "line": i + 1,
+                         "match": stripped[:120], "text": block[:700]})
+            if len(out) >= limit:
+                return out
+    return out
+
+
+def loops(repo: Path) -> dict:
+    """What the project actually does, from the files that automate it."""
+    found: dict[str, list[str]] = {}
+    for name in LOOP_FILES:
+        p = repo / name
+        if not p.exists():
+            continue
+        if p.is_dir():
+            found[name] = sorted(f.name for f in p.iterdir() if f.is_file())
+        else:
+            found[name] = [name]
+    scripts: list[str] = []
+    pkg = repo / "package.json"
+    if pkg.exists():
+        try:
+            scripts = sorted(json.loads(pkg.read_text()).get("scripts", {}))
+        except (json.JSONDecodeError, OSError):
+            pass
+    make = repo / "Makefile"
+    targets: list[str] = []
+    if make.exists():
+        targets = sorted(set(re.findall(r"(?m)^([a-zA-Z][\w.-]*):(?!=)", make.read_text())))
+    return {"files": found, "npm_scripts": scripts, "make_targets": targets}
+
+
+def agent_docs(repo: Path) -> list[dict]:
+    out = []
+    for name in AGENT_FILES:
+        p = repo / name
+        if not p.exists():
+            continue
+        if p.is_dir():
+            out.append({"path": name, "kind": "dir",
+                        "entries": sorted(f.name for f in p.rglob("*") if f.is_file())[:40]})
+        else:
+            text = p.read_text(encoding="utf-8", errors="ignore")
+            # ЗАГОЛОВКИ ВНЕ ОГРАЖДЁННЫХ БЛОКОВ. `^#` внутри ```bash — это
+            # комментарий шелла, и без этой проверки оглавление CLAUDE.md
+            # наполовину состоит из строк вроде «# The verification key is…».
+            # Поймано первым же прогоном на настоящем репозитории.
+            headings, fenced = [], False
+            for line in text.splitlines():
+                if line.lstrip().startswith("```"):
+                    fenced = not fenced
+                    continue
+                if not fenced:
+                    m = re.match(r"^#{1,3} (.+)$", line)
+                    if m:
+                        headings.append(m.group(1))
+            out.append({"path": name, "kind": "file", "lines": len(text.splitlines()),
+                        "headings": headings[:60]})
+    return out
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--repo", default=".")
+    ap.add_argument("--since", default=None, help="только коммиты после этой ревизии")
+    ap.add_argument("--limit", type=int, default=1500, help="сколько коммитов читать")
+    ap.add_argument("--min-body", type=int, default=6,
+                    help="со скольких строк тело считается объяснением")
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args()
+
+    repo = Path(args.repo).resolve()
+    if not (repo / ".git").exists():
+        print(f"hindsight: {repo} не git-репозиторий", file=sys.stderr)
+        return 2
+
+    rows = commits(repo, args.since, args.limit)
+    report = {
+        "repo": str(repo),
+        "commits_read": len(rows),
+        "loops": loops(repo),
+        "agent_docs": agent_docs(repo),
+        "reverts": reverts(rows),
+        "explained": explained(rows, args.min_body),
+        "repeat_offenders": repeat_offenders(repo, rows[:400], 12),
+        "arguing_comments": arguing_comments(repo, 60),
+    }
+
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+
+    def head(title: str, n: int) -> None:
+        print(f"\n{'=' * 70}\n{title}  ({n})\n{'=' * 70}")
+
+    print(f"репозиторий: {report['repo']}")
+    print(f"прочитано коммитов: {report['commits_read']}")
+
+    head("ЦИКЛЫ — что проект делает регулярно", len(report["loops"]["files"]))
+    for name, entries in report["loops"]["files"].items():
+        print(f"  {name}: {', '.join(entries[:8])}")
+    if report["loops"]["make_targets"]:
+        print(f"  make: {', '.join(report['loops']['make_targets'][:15])}")
+    if report["loops"]["npm_scripts"]:
+        print(f"  npm: {', '.join(report['loops']['npm_scripts'][:15])}")
+
+    head("УЖЕ НАПИСАННЫЕ ИНСТРУКЦИИ АГЕНТУ", len(report["agent_docs"]))
+    for d in report["agent_docs"]:
+        extra = f"{d.get('lines', '')} строк" if d["kind"] == "file" else f"{len(d.get('entries', []))} файлов"
+        print(f"  {d['path']}  {extra}")
+        for h in d.get("headings", [])[:8]:
+            print(f"      · {h}")
+
+    head("РЕВЕРТЫ — записанные ошибки", len(report["reverts"]))
+    for r in report["reverts"][:10]:
+        print(f"  {r['sha']} {r['date']}  {r['subject'][:70]}")
+
+    head("ФАЙЛЫ, КОТОРЫЕ КУСАЮТСЯ — история в основном починки", len(report["repeat_offenders"]))
+    for r in report["repeat_offenders"]:
+        print(f"  {r['path']}  {r['repairs']}/{r['touches']} правок — починки")
+        for s in r["subjects"][:3]:
+            print(f"      · {s[:66]}")
+
+    head("КОММЕНТАРИИ, КОТОРЫЕ СПОРЯТ", len(report["arguing_comments"]))
+    for c in report["arguing_comments"][:12]:
+        print(f"  {c['path']}:{c['line']}  {c['match'][:66]}")
+
+    head("КОММИТЫ С ОБЪЯСНЕНИЕМ", len(report["explained"]))
+    for c in report["explained"][:15]:
+        print(f"  {c['sha']} [{c['lines']:2} стр.] {c['subject'][:60]}")
+
+    print(f"""
+{'=' * 70}
+Полный отчёт: --json. Это КАНДИДАТЫ, а не выводы: рубец становится
+правилом только когда понятно, что именно он запрещает и чем это было
+оплачено.""")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

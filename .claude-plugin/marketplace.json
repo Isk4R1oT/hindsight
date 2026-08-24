@@ -1,0 +1,15 @@
+{
+  "name": "hindsight",
+  "owner": {
+    "name": "Igor Afonin",
+    "url": "https://github.com/Isk4R1oT"
+  },
+  "plugins": [
+    {
+      "name": "hindsight",
+      "source": "./",
+      "description": "Turn what your repository already learned into skills your agent will actually use."
+    }
+  ],
+  "description": "Mine what a repository already learned — commits, reverts, and the comments that argue against a rejected approach — and turn it into project skills whose every command has been run."
+}

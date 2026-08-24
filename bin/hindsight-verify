@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+"""Check that skills have not decayed away from the repository.
+
+WHY THIS EXISTS AT ALL. A skill is loaded into the model's context and read as
+authority. One command that no longer works, one path that was renamed, and the
+agent confidently does the wrong thing — with more conviction than if the skill
+had never existed. That makes a stale skill worse than a missing one, and it is
+the failure mode this whole tool has to be built against.
+
+It is not hypothetical. Two container gates in the project this was written for
+went red against a HEALTHY product because they named an implementation detail
+that had been renamed; nobody noticed for weeks, and a red suite teaches people
+to ignore suites.
+
+WHAT IT CHECKS BY DEFAULT, AND WHY NOT MORE. References, not side effects:
+every path a skill names, every binary it invokes, every make target and script
+entry it calls. Running the commands would prove more and is refused by default
+for the obvious reason — a skill may legitimately contain `docker compose down
+-v` or `git push`, and a verifier that executes what it reads is a verifier that
+deletes a volume during code review.
+
+`--run` opts in, and only for blocks the author marked. Marking is deliberate
+friction: it makes the author decide, once, which of their own commands are safe
+to execute unattended.
+
+    hindsight-verify [--skills DIR] [--repo DIR] [--run] [--json]
+
+Exit code 1 if anything is stale, so it belongs in CI.
+"""
+
+import argparse
+import json
+import re
+import shutil
+from fnmatch import fnmatch
+import subprocess
+import sys
+from pathlib import Path
+
+FENCE = re.compile(r"```(\w+)?[^\n]*\n(.*?)```", re.S)
+BACKTICKED = re.compile(r"`([^`\n]+)`")
+# Плейсхолдер: проверять его бессмысленно, автор и не имел в виду настоящий путь.
+PLACEHOLDER = re.compile(r"[<>{}]|\.\.\.|\$\{|\$[A-Z_]|\*")
+# Похоже на путь: есть слэш или расширение, нет пробелов.
+LOOKS_LIKE_PATH = re.compile(r"^[\w./@-]+$")
+RUNNABLE = re.compile(r"(?i)<!--\s*hindsight:run\s*-->")
+
+# Слова, которые начинают строку кода, а не команду оболочки.
+# Расширения, по которым слово без слэша всё-таки считается файлом.
+KNOWN_SUFFIXES = {
+    ".py", ".js", ".ts", ".sh", ".go", ".rs", ".rb", ".java", ".md", ".txt",
+    ".json", ".yml", ".yaml", ".toml", ".cfg", ".ini", ".env", ".lock",
+    ".sql", ".html", ".css", ".service", ".timer", ".db", ".jsonl",
+}
+
+NOT_A_COMMAND = {"if", "then", "else", "fi", "for", "do", "done", "while",
+                 "case", "esac", "function", "export", "set", "cd", "echo",
+                 "printf", "return", "exit", "source", "."}
+
+
+def ignored(repo: Path) -> list[str]:
+    """Пути, которые скилл называет ГИПОТЕТИЧЕСКИ.
+
+    Найдено самопроверкой этого же плагина: скилл `export` перечисляет
+    `AGENTS.md`, `CONVENTIONS.md` и `.cursor/rules` как ЦЕЛИ генерации, а не как
+    существующие файлы, и верификатор честно обвинил его в протухании восемь раз
+    подряд.
+
+    Отличить «утверждает, что файл есть» от «упоминает, что файл может быть»
+    по тексту нельзя, и попытка угадать даст ровно тот шум, против которого этот
+    инструмент построен. Поэтому намерение объявляет автор — один раз, в файле,
+    который читается как любой .gitignore.
+    """
+    f = repo / ".hindsightignore"
+    if not f.exists():
+        return []
+    return [line.strip() for line in f.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.startswith("#")]
+
+
+def skills(root: Path) -> list[Path]:
+    return sorted(root.rglob("SKILL.md"))
+
+
+def frontmatter(text: str) -> tuple[dict, str]:
+    if not text.startswith("---\n"):
+        return {}, text
+    _, block, body = text.split("---\n", 2)
+    data: dict = {}
+    key = None
+    for line in block.splitlines():
+        if not line.strip():
+            continue
+        if re.match(r"^\s+", line) and key:
+            data[key] += " " + line.strip()
+            continue
+        if ":" in line:
+            key, _, value = line.partition(":")
+            key = key.strip()
+            data[key] = value.strip().strip('"').strip("'")
+    return data, body
+
+
+def paths_named(body: str) -> set[str]:
+    """Пути, названные в тексте скилла.
+
+    Из обратных кавычек, а не из всего подряд: скилл — проза, и «в
+    prototype/» без кавычек это предложение, а не ссылка. Кавычки — сигнал
+    автора «это идентификатор», и уважать его дешевле, чем угадывать.
+    """
+    out = set()
+    for token in BACKTICKED.findall(body):
+        token = token.strip().rstrip(",.;:")
+        if PLACEHOLDER.search(token) or not LOOKS_LIKE_PATH.match(token):
+            continue
+        if token.startswith(("http", "-")):
+            continue
+        # ВЕДУЩИЙ СЛЭШ — ЭТО ПУТЬ URL, А НЕ ФАЙЛА. Первый прогон обвинил
+        # `/mask`, `/health` и ещё одиннадцать эндпоинтов в том, что их нет на
+        # диске. Абсолютные пути в скилле почти всегда машинно-специфичны и
+        # проверять их всё равно бессмысленно.
+        if token.startswith("/"):
+            continue
+        # ТОЧКА В ИДЕНТИФИКАТОРЕ — НЕ РАСШИРЕНИЕ. `choice.index`, `delta.content`
+        # и `sys.path` — это код, а `127.0.0.1` — адрес. Путём считается то, у
+        # чего есть слэш ИЛИ узнаваемое расширение файла.
+        suffix = Path(token).suffix.lower()
+        if "/" not in token and suffix not in KNOWN_SUFFIXES:
+            continue
+        out.add(token)
+    return out
+
+
+def commands_named(body: str) -> set[str]:
+    """Первое слово каждой строки в bash-блоках."""
+    out = set()
+    for lang, code in FENCE.findall(body):
+        if lang not in ("bash", "sh", "shell", "console", "zsh"):
+            continue
+        continued = False
+        for raw in code.splitlines():
+            line = raw.strip()
+            # ПРОДОЛЖЕНИЕ СТРОКИ — НЕ НОВАЯ КОМАНДА. Без этого перенос в
+            # `for t in a b c \` превратил имена тестов в «отсутствующие
+            # команды», а флаг после `\` — в «отсутствующий бинарник».
+            was_continued, continued = continued, raw.rstrip().endswith("\\")
+            if was_continued or not line or line.startswith("#"):
+                continue
+            first = line.split()[0]
+            if first in NOT_A_COMMAND or PLACEHOLDER.search(first):
+                continue
+            if first.startswith(("-", "$")) or "://" in first:
+                continue
+            out.add(first)
+    return out
+
+
+def make_targets(repo: Path) -> set[str]:
+    mk = repo / "Makefile"
+    if not mk.exists():
+        return set()
+    return set(re.findall(r"(?m)^([a-zA-Z][\w.-]*):(?!=)", mk.read_text(errors="ignore")))
+
+
+def npm_scripts(repo: Path) -> set[str]:
+    pkg = repo / "package.json"
+    if not pkg.exists():
+        return set()
+    try:
+        return set(json.loads(pkg.read_text()).get("scripts", {}))
+    except (json.JSONDecodeError, OSError):
+        return set()
+
+
+def subcommands(body: str, prefix: str) -> set[str]:
+    """`make X`, `npm run X` — цель может исчезнуть, а команда останется."""
+    pattern = re.compile(rf"(?m)^\s*{prefix}\s+([\w.:-]+)")
+    return {m for m in pattern.findall(body) if not PLACEHOLDER.search(m)}
+
+
+def check(skill: Path, repo: Path, run: bool, skip: list[str]) -> list[dict]:
+    text = skill.read_text(encoding="utf-8")
+    meta, body = frontmatter(text)
+    findings: list[dict] = []
+    where = str(skill.relative_to(repo)) if skill.is_relative_to(repo) else str(skill)
+
+    # ДВЕ РАЗНЫЕ ВЕЩИ, И ПУТАТЬ ИХ — СНОВА КРИЧАТЬ ВОЛКОМ.
+    #
+    # «error» — скилл разошёлся с репозиторием: он называет путь, которого нет
+    # нигде. Это протухание, и оно чинится правкой скилла.
+    #
+    # «note» — на ЭТОЙ машине чего-то нет. `systemctl` отсутствует на macOS не
+    # потому, что скилл устарел, а потому, что скилл написан про боевой хост.
+    # Объявить это поломкой значит сделать verify бесполезным на ноутбуке — а
+    # именно там его и будут запускать чаще всего.
+    #
+    # Код возврата поднимают только error'ы.
+    def add(kind: str, detail: str, severity: str = "error") -> None:
+        findings.append({"skill": where, "kind": kind,
+                         "detail": detail, "severity": severity})
+
+    # Описание — это ВЕСЬ интерфейс скилла: по нему модель решает, брать его
+    # или нет. Скилл без описания не сработает никогда, а с коротким —
+    # сработает не тогда.
+    if not meta.get("description"):
+        add("no-description", "во фронтматтере нет description — скилл не будет выбран")
+    elif len(meta["description"]) < 60:
+        add("thin-description",
+            f"описание в {len(meta['description'])} символов — слишком узко, "
+            "чтобы модель поняла, КОГДА брать скилл")
+
+    for path in sorted(paths_named(body)):
+        if any(fnmatch(path, pattern) for pattern in skip):
+            continue
+        candidate = repo / path
+        if candidate.exists():
+            continue
+        # Может быть относительным к подкаталогу — ищем по имени, прежде чем
+        # обвинять: скилл, написанный из prototype/, законно пишет `vault.py`.
+        if list(repo.rglob(Path(path).name))[:1]:
+            continue
+        add("missing-path", f"{path} не существует")
+
+    for cmd in sorted(commands_named(body)):
+        if shutil.which(cmd) or (repo / cmd).exists():
+            continue
+        add("command-not-here", f"{cmd} нет в PATH этой машины", "note")
+
+    for target in subcommands(body, "make"):
+        if any(fnmatch(f"make {target}", pattern) for pattern in skip):
+            continue
+        if target not in make_targets(repo):
+            add("missing-make-target", f"make {target} — такой цели нет")
+
+    for script in subcommands(body, "npm run"):
+        if script not in npm_scripts(repo):
+            add("missing-npm-script", f"npm run {script} — такого скрипта нет")
+
+    if run:
+        for lang, code in FENCE.findall(body):
+            if lang not in ("bash", "sh", "shell"):
+                continue
+            if not RUNNABLE.search(body[:body.index(code)][-200:]):
+                continue
+            result = subprocess.run(["bash", "-c", code], cwd=repo,
+                                    capture_output=True, text=True, timeout=300)
+            if result.returncode != 0:
+                add("block-failed",
+                    f"помеченный блок вернул {result.returncode}: "
+                    f"{result.stderr.strip().splitlines()[-1][:160] if result.stderr.strip() else ''}")
+    return findings
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--skills", default=".claude/skills")
+    ap.add_argument("--repo", default=".")
+    ap.add_argument("--run", action="store_true",
+                    help="выполнять блоки, помеченные <!-- hindsight:run -->")
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args()
+
+    repo = Path(args.repo).resolve()
+    root = (repo / args.skills) if not Path(args.skills).is_absolute() else Path(args.skills)
+    if not root.exists():
+        print(f"hindsight: нет каталога скиллов {root}", file=sys.stderr)
+        return 2
+
+    found = skills(root)
+    if not found:
+        print(f"hindsight: в {root} нет ни одного SKILL.md", file=sys.stderr)
+        return 2
+
+    skip = ignored(repo)
+    findings: list[dict] = []
+    for s in found:
+        findings.extend(check(s, repo, args.run, skip))
+
+    errors = [f for f in findings if f["severity"] == "error"]
+    notes = [f for f in findings if f["severity"] == "note"]
+
+    if args.json:
+        print(json.dumps({"skills": len(found), "errors": errors, "notes": notes},
+                         ensure_ascii=False, indent=2))
+        return 1 if errors else 0
+
+    print(f"проверено скиллов: {len(found)}")
+
+    def show(title: str, items: list[dict]) -> None:
+        if not items:
+            return
+        print(f"\n{title}")
+        by_skill: dict[str, list[dict]] = {}
+        for f in items:
+            by_skill.setdefault(f["skill"], []).append(f)
+        for skill, rows in by_skill.items():
+            print(f"  {skill}")
+            for i in rows:
+                print(f"    [{i['kind']}] {i['detail']}")
+
+    show("РАЗОШЛОСЬ С РЕПОЗИТОРИЕМ — чинить в скилле:", errors)
+    show("НЕ НА ЭТОЙ МАШИНЕ — не поломка скилла:", notes)
+
+    if not errors:
+        print("\nвсё, что скиллы называют, существует в репозитории")
+        return 0
+    print(f"\nрасхождений: {len(errors)}")
+    print("Скилл читается моделью как истина. Устаревший хуже отсутствующего:")
+    print("агент делает не то с бо́льшей уверенностью, чем если бы скилла не было.")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

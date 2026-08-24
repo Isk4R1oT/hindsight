@@ -1,0 +1,10 @@
+{
+  "name": "hindsight",
+  "description": "Turn what your repository already learned into skills your agent will actually use. Mines commit history, reverts, and the comments that explain why an approach was rejected — then writes project skills whose every command has been run, and verifies they have not decayed.",
+  "version": "0.1.0",
+  "author": { "name": "Igor Afonin" },
+  "homepage": "https://github.com/Isk4R1oT/hindsight",
+  "repository": "https://github.com/Isk4R1oT/hindsight",
+  "license": "MIT",
+  "keywords": ["skills", "agents", "git-history", "onboarding", "AGENTS.md"]
+}

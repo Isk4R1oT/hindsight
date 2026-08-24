@@ -1,0 +1,42 @@
+# Плагин ест собственную еду: его скиллы проверяются его же верификатором.
+name: checks
+on: { push: { branches: ["**"] }, pull_request: {} }
+
+jobs:
+  self:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }   # майнеру нужна история
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+
+      - name: манифест плагина валиден
+        run: python3 -c "import json; json.load(open('.claude-plugin/plugin.json')); json.load(open('.claude-plugin/marketplace.json'))"
+
+      - name: инструменты запускаются
+        run: |
+          ./bin/hindsight-mine --repo . --limit 50 >/dev/null
+          ./bin/hindsight-verify --repo . --skills skills --json >/dev/null || true
+
+      - name: наши собственные скиллы не протухли
+        run: ./bin/hindsight-verify --repo . --skills skills
+
+      - name: у каждого скилла есть описание, и оно не узкое
+        run: |
+          python3 - <<'PY'
+          import pathlib, sys
+          bad = []
+          for f in pathlib.Path("skills").rglob("SKILL.md"):
+              text = f.read_text(encoding="utf-8")
+              if not text.startswith("---\n"):
+                  bad.append(f"{f}: нет фронтматтера"); continue
+              block = text.split("---\n")[1]
+              desc = [l for l in block.splitlines() if l.startswith("description:")]
+              if not desc:
+                  bad.append(f"{f}: нет description")
+              elif len(block[block.index("description:"):]) < 80:
+                  bad.append(f"{f}: описание слишком узкое")
+          print("\n".join(bad) or "все скиллы описаны")
+          sys.exit(1 if bad else 0)
+          PY
