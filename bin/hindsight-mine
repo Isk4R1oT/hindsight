@@ -59,6 +59,43 @@ ARGUING = re.compile(
 # prefixes plus the plain-English forms, because most repositories mix them.
 REPAIRING = re.compile(r"(?i)^(fix|revert|hotfix|bug|regress|patch)\b|^(fix|revert)[(:]")
 
+# Строительные леса шаблона PR. В репозитории с шаблоном длина тела набирается
+# заголовками и чекбоксами, а не рассуждением: у ruff 22 из 25 верхних «уроков»
+# оказались шаблонными, у fastapi 24 из 25. Считать надо содержательные строки.
+BOILERPLATE = re.compile(
+    r"(?i)^\s*(?:#{1,4}\s*)?(summary|test plan|changes|motivation|checklist|"
+    r"description|context|how to test|screenshots?|related issues?|"
+    r"breaking changes?|notes?)\s*:?\s*$"
+    r"|^\s*[-=*_]{2,}\s*$"
+    r"|^\s*-\s*\[[ xX]\]"
+    r"|^\s*(closes|fixes|refs|resolves)\s+#\d+\s*$"
+    r"|^\s*(co-authored-by|signed-off-by|reviewed-by):"
+    r"|^\s*https?://\S+\s*$"
+)
+
+
+# Маркеры разведены по редкости, измеренной на ruff (915 кандидатов):
+# «instead of» встречается у 12%, «measured / cost us» — у 1%. Редкий маркер
+# различает, частый только создаёт ничью. Без этого 221 кандидат получал
+# одинаковый балл, и топ-25 отбирался по дате, а не по качеству.
+STRONG = re.compile(
+    r"(?i)\b(was tried|we tried|turned out|used to|does not work|doesn't work|"
+    r"is wrong|the wrong|measured|cost us|deliberately|on purpose|"
+    r"вместо|пробовал|оказалось|не работает|неверн|измер|замер|стоил|намеренно)\b"
+)
+WEAK = re.compile(
+    r"(?i)\b(instead of|rather than|breaks|broke|never|must not|do not|don't|"
+    r"ломает|сломал|нельзя|никогда не|из-за чего)\b"
+)
+
+
+def substantive_lines(body: str) -> int:
+    """Строки, которые кто-то написал сам, а не проставил по шаблону."""
+    return sum(
+        1 for line in body.splitlines()
+        if line.strip() and not BOILERPLATE.match(line) and len(line.strip()) > 3
+    )
+
 # Where the loops live. Order matters only for reporting.
 LOOP_FILES = [
     ".github/workflows", ".gitlab-ci.yml", "Makefile", "justfile", "Taskfile.yml",
@@ -143,12 +180,20 @@ def _lesson_score(commit: dict) -> int:
     часто сформулирован без слов из списка. Поэтому — сумма сигналов.
     """
     body = commit["body"]
-    score = min(commit["body_lines"], 12)
-    if ARGUING.search(body):
-        score += 10
+    # Длина — слабейший сигнал и стоит последней. В репозитории, где КАЖДЫЙ
+    # коммит описан подробно (ruff: 17k коммитов, у всех «## Summary» и абзац
+    # текста), длина не различает ничего: наверх лезут обычные багфиксы.
+    # Различает только аргументация — «почему очевидный путь неверен».
+    score = min(substantive_lines(body), 6)
+    # Каждое ПОПАДАНИЕ, а не факт совпадения: коммит, объясняющий отказ от
+    # трёх альтернатив, ценнее того, где «never» встретилось один раз.
+    score += 9 * min(len(STRONG.findall(body)), 3)
+    score += 3 * min(len(WEAK.findall(body)), 3)
     if REPAIRING.search(commit["subject"]):
         score += 6
-    if commit["subject"].lower().startswith("revert"):
+    # Реверт ценен объяснением, а не фактом отката: тело из одних SHA
+    # («Reverting commits: fc9dfac ...») урока не несёт.
+    if commit["subject"].lower().startswith("revert") and ARGUING.search(body):
         score += 12
     return score
 
