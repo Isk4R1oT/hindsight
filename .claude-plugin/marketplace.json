@@ -8,8 +8,8 @@
     {
       "name": "hindsight",
       "source": "./",
-      "description": "Turn what your repository already learned into skills your agent will actually use."
+      "description": "Your CLAUDE.md says what the project is, not how to run it. hindsight finds the missing operating instructions and writes them as skills."
     }
   ],
-  "description": "Mine what a repository already learned — commits, reverts, and the comments that argue against a rejected approach — and turn it into project skills whose every command has been run."
+  "description": "Extract the operational primitives an agent needs to work in a repository — test and lint invocations, commit gates, generated files, deploy sequences — each with its source file, and turn the missing ones into project skills whose every command has been executed."
 }

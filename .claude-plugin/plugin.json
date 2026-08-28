@@ -1,10 +1,20 @@
 {
   "name": "hindsight",
-  "description": "Turn what your repository already learned into skills your agent will actually use. Mines commit history, reverts, and the comments that explain why an approach was rejected — then writes project skills whose every command has been run, and verifies they have not decayed.",
-  "version": "0.1.0",
-  "author": { "name": "Igor Afonin" },
+  "description": "Your CLAUDE.md says what the project is, not how to run it. hindsight extracts the operational primitives an agent needs — how tests are run, what blocks a commit, which files must never be hand-edited, what the deploy sequence is — each with the file it came from, then writes project skills whose every command has been executed, and verifies they have not decayed. Repository history is read as a second signal.",
+  "version": "0.2.0",
+  "author": {
+    "name": "Igor Afonin"
+  },
   "homepage": "https://github.com/Isk4R1oT/hindsight",
   "repository": "https://github.com/Isk4R1oT/hindsight",
   "license": "MIT",
-  "keywords": ["skills", "agents", "git-history", "onboarding", "AGENTS.md"]
+  "keywords": [
+    "skills",
+    "agents",
+    "onboarding",
+    "CLAUDE.md",
+    "AGENTS.md",
+    "ci",
+    "developer-experience"
+  ]
 }
