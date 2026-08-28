@@ -28,6 +28,8 @@ to execute unattended.
 Exit code 1 if anything is stale, so it belongs in CI.
 """
 
+from __future__ import annotations
+
 import argparse
 import json
 import re

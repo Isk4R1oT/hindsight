@@ -30,6 +30,8 @@ hangs on.
     hindsight-mine [--repo PATH] [--since REV] [--limit N] [--json]
 """
 
+from __future__ import annotations
+
 import argparse
 import collections
 import json
@@ -46,7 +48,11 @@ ARGUING = re.compile(
     r"instead of|rather than|was tried|we tried|used to|turned out|"
     r"does not work|doesn't work|is wrong|the wrong|breaks|broke|"
     r"measured|cost us|costs?\b.{0,20}\b(recall|precision|points?|pp)|"
-    r"deliberately|on purpose|never |must not|do not |don't )"
+    r"deliberately|on purpose|never |must not|do not |don't|"
+    # Русские эквиваленты: коммиты в смешанных командах пишут на двух языках,
+    # и англоязычный список молча пропускал половину репозитория.
+    r"вместо|пробовал|оказалось|не работает|неверн|ломает|сломал|"
+    r"измер|замер|стоил|из-за чего|нельзя|намеренно|никогда не)"
 )
 
 # A commit whose SUBJECT says it is repairing something. Conventional-commit
@@ -128,20 +134,48 @@ def reverts(rows: list[dict]) -> list[dict]:
     ]
 
 
-def explained(rows: list[dict], min_lines: int) -> list[dict]:
-    """Commits whose author thought the reasoning was worth writing.
+def _lesson_score(commit: dict) -> int:
+    """Насколько коммит похож на УРОК, а не на отчёт о проделанной работе.
 
-    The threshold is a knob and not a truth: a repository of one-line commits
-    needs it at 2, one whose commits carry full reasoning needs 8 or the report
-    is the whole
-    log. `--json` consumers should re-run with a different value rather than
-    trust this default.
+    Одной длины тела недостаточно: репозиторий, где автор пишет подробные
+    статус-апдейты, отдаёт 93% коммитов как «объяснённые», и среди них нет
+    ни одного урока. Одних маркеров аргумента тоже мало: настоящий урок
+    часто сформулирован без слов из списка. Поэтому — сумма сигналов.
     """
-    return [
-        {"sha": c["sha"], "date": c["date"], "subject": c["subject"],
-         "lines": c["body_lines"], "body": c["body"][:1200]}
-        for c in rows if c["body_lines"] >= min_lines
-    ]
+    body = commit["body"]
+    score = min(commit["body_lines"], 12)
+    if ARGUING.search(body):
+        score += 10
+    if REPAIRING.search(commit["subject"]):
+        score += 6
+    if commit["subject"].lower().startswith("revert"):
+        score += 12
+    return score
+
+
+def explained(rows: list[dict], min_lines: int, limit: int) -> dict:
+    """Коммиты, где автор счёл рассуждение достойным записи.
+
+    Возвращает НЕ плоский список, а top-N по score плюс честный счётчик
+    отброшенного. Плоский список ломает то, ради чего написан скрипт:
+    на репозитории в 300 коммитов он даёт отчёт на 77 тысяч токенов —
+    то есть переносит сжигание контекста из git log в отчёт.
+    """
+    ranked = sorted(
+        (c for c in rows if c["body_lines"] >= min_lines),
+        key=_lesson_score,
+        reverse=True,
+    )
+    return {
+        "total": len(ranked),
+        "shown": min(len(ranked), limit),
+        "items": [
+            {"sha": c["sha"], "date": c["date"], "subject": c["subject"],
+             "lines": c["body_lines"], "score": _lesson_score(c),
+             "body": c["body"][:900]}
+            for c in ranked[:limit]
+        ],
+    }
 
 
 def repeat_offenders(repo: Path, rows: list[dict], limit: int) -> list[dict]:
@@ -169,12 +203,15 @@ def repeat_offenders(repo: Path, rows: list[dict], limit: int) -> list[dict]:
     return sorted(out, key=lambda r: -r["repairs"])[:limit]
 
 
-def arguing_comments(repo: Path, limit: int) -> list[dict]:
+def arguing_comments(repo: Path, limit: int) -> dict:
     """Comments that argue against an alternative.
 
     Read from the WORKING TREE, not from history: a comment that survived to
     today is one that is still true, and one deleted three years ago is a lesson
     the repository already unlearned.
+
+    Сканирование НЕ обрывается на потолке: иначе отчёт не может сказать,
+    сколько находок отброшено, и молчаливое усечение читается как «это всё».
     """
     files = [f for f in git(repo, "ls-files").splitlines()
              if Path(f).suffix in SOURCE_SUFFIXES and not GENERATED.search(f)]
@@ -201,10 +238,8 @@ def arguing_comments(repo: Path, limit: int) -> list[dict]:
             start, end = max(0, i - 2), min(len(lines), i + 6)
             block = "\n".join(l.rstrip() for l in lines[start:end])
             out.append({"path": rel, "line": i + 1,
-                         "match": stripped[:120], "text": block[:700]})
-            if len(out) >= limit:
-                return out
-    return out
+                        "match": stripped[:120], "text": block[:500]})
+    return {"total": len(out), "shown": min(len(out), limit), "items": out[:limit]}
 
 
 def loops(repo: Path) -> dict:
@@ -269,6 +304,10 @@ def main() -> int:
     ap.add_argument("--limit", type=int, default=1500, help="сколько коммитов читать")
     ap.add_argument("--min-body", type=int, default=6,
                     help="со скольких строк тело считается объяснением")
+    ap.add_argument("--limit-comments", type=int, default=20,
+                    help="сколько спорящих комментариев показать")
+    ap.add_argument("--limit-lessons", type=int, default=25,
+                    help="сколько уроков показать: отчёт читает модель, не человек")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
 
@@ -284,9 +323,9 @@ def main() -> int:
         "loops": loops(repo),
         "agent_docs": agent_docs(repo),
         "reverts": reverts(rows),
-        "explained": explained(rows, args.min_body),
+        "explained": explained(rows, args.min_body, args.limit_lessons),
         "repeat_offenders": repeat_offenders(repo, rows[:400], 12),
-        "arguing_comments": arguing_comments(repo, 60),
+        "arguing_comments": arguing_comments(repo, args.limit_comments),
     }
 
     if args.json:
@@ -324,13 +363,21 @@ def main() -> int:
         for s in r["subjects"][:3]:
             print(f"      · {s[:66]}")
 
-    head("КОММЕНТАРИИ, КОТОРЫЕ СПОРЯТ", len(report["arguing_comments"]))
-    for c in report["arguing_comments"][:12]:
+    comments = report["arguing_comments"]
+    head("КОММЕНТАРИИ, КОТОРЫЕ СПОРЯТ", comments["total"])
+    for c in comments["items"]:
         print(f"  {c['path']}:{c['line']}  {c['match'][:66]}")
+    if comments["total"] > comments["shown"]:
+        print(f"  … ещё {comments['total'] - comments['shown']}"
+              f" — показать больше: --limit-comments N")
 
-    head("КОММИТЫ С ОБЪЯСНЕНИЕМ", len(report["explained"]))
-    for c in report["explained"][:15]:
-        print(f"  {c['sha']} [{c['lines']:2} стр.] {c['subject'][:60]}")
+    lessons = report["explained"]
+    head("КОММИТЫ С ОБЪЯСНЕНИЕМ — по убыванию похожести на урок", lessons["total"])
+    for c in lessons["items"]:
+        print(f"  [{c['score']:>3}] {c['sha']} {c['subject'][:60]}")
+    if lessons["total"] > lessons["shown"]:
+        print(f"  … ещё {lessons['total'] - lessons['shown']}"
+              f" — показать больше: --limit-lessons N")
 
     print(f"""
 {'=' * 70}
