@@ -78,13 +78,20 @@ _HEAD = re.compile(r"(?:^|&&|\|\||\||;|\bthen\b|\bdo\b)\s*(?:[A-Z_]+=\S+\s+)*([^
 RUNNERS = re.compile(
     r"^(?:uv\s+run(?:\s+--\S+)*|poetry\s+run|pipenv\s+run|hatch\s+run|"
     r"npx|pnpm\s+(?:exec|run)|yarn\s+run|npm\s+run|bunx|"
+    r"coverage\s+run(?:\s+--\S+)*|"
     r"python3?\s+-m|cargo|go|make|just|sudo|time|env)\s+"
 )
+
+# `${PREFIX}coverage` — путь, собранный переменной. Без её снятия исполняемым
+# токеном считается «${PREFIX}coverage», и инструмент не опознаётся: так
+# устроен httpx, где весь запуск тестов идёт через scripts/test.
+VAR_PREFIX = re.compile(r"^\$\{[A-Za-z_][\w]*\}|^\$[A-Za-z_][\w]*")
 
 
 def _invocation(chunk: str) -> str:
     """Исполняемый файл и его подкоманда — после обёрток и присваиваний."""
-    tokens = [t for t in chunk.split() if "=" not in t]
+    tokens = [VAR_PREFIX.sub("", t) for t in chunk.split() if "=" not in t]
+    tokens = [t for t in tokens if t]
     text = " ".join(tokens)
     while True:
         stripped = RUNNERS.sub("", text, count=1)
@@ -94,11 +101,39 @@ def _invocation(chunk: str) -> str:
     return " ".join(text.split()[:2])
 
 
+def _delegated(command: str, repo: Path) -> str | None:
+    """Команда вида `scripts/test` — инструмент лежит ВНУТРИ скрипта.
+
+    Так устроен httpx и всё, что следует соглашению scripts/: в CI видно
+    только `scripts/test`, и без чтения файла примитив теряется целиком.
+    """
+    m = re.match(r"^\s*[\"']?(?:\./)?((?:scripts|bin|tools)/[\w.-]+)[\"']?\s*$", command)
+    if not m:
+        return None
+    target = repo / m.group(1)
+    if not target.is_file():
+        return None
+    try:
+        body = target.read_text(errors="ignore")[:4000]
+    except OSError:
+        return None
+    for line in body.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        kind = classify(line)
+        if kind:
+            return kind
+    return None
+
+
 def classify(command: str) -> str | None:
     for chunk in _HEAD.findall(command):
         tokens = _invocation(chunk).split()
         if not tokens:
             continue
+        if tokens[0] == "-m" and len(tokens) > 1:
+            tokens = tokens[1:]
         exe = Path(tokens[0]).name
         if len(tokens) > 1:
             kind = SUBCOMMAND_KIND.get((exe, tokens[1]))
@@ -160,10 +195,21 @@ def sequences(repo: Path, files: list[str]) -> list[dict]:
             continue
         if rel.startswith(".github/workflows"):
             for job, steps in _workflow_steps(text):
-                kinds = {classify(s) for s in steps} - {None}
+                kinds = {classify(s) or _delegated(s, repo) for s in steps} - {None}
                 if kinds:
                     out.append({"name": job, "source": rel, "steps": steps[:12],
                                 "kinds": sorted(k for k in kinds if k)})
+        elif path.name == "package.json":
+            # Вся JS-экосистема держит примитивы здесь, а не в CI.
+            try:
+                scripts = (json.loads(text).get("scripts") or {})
+            except json.JSONDecodeError:
+                scripts = {}
+            for name, cmd in scripts.items():
+                kind = classify(cmd)
+                if kind:
+                    out.append({"name": f"npm:{name}", "source": rel,
+                                "steps": [cmd], "kinds": [kind]})
         elif path.name in {"Makefile", "justfile"}:
             for m in re.finditer(r"^([a-zA-Z][\w-]*):[^=\n]*\n((?:\t.+\n)+)", text, re.M):
                 steps = [x.strip() for x in m.group(2).splitlines() if x.strip()]
@@ -174,14 +220,38 @@ def sequences(repo: Path, files: list[str]) -> list[dict]:
     return out
 
 
-def commands(sequences_: list[dict]) -> dict[str, list[dict]]:
+# Шаг подготовки: он не примитив сам по себе, но без него примитив не
+# запустится. Замер на восьми репозиториях: три самых дорогих прогона
+# (httpx 620с, pydantic 237с, poetry 179с) сгорели именно здесь — агент
+# воспроизвёл команду без её обвязки и доустанавливал зависимости руками.
+SETUP = re.compile(
+    r"(?i)\b(uv\s+sync|poetry\s+install|pip\s+install|npm\s+(?:ci|install)|"
+    r"pnpm\s+install|yarn\s+install|bundle\s+install|cargo\s+fetch|"
+    r"go\s+mod\s+download|make\s+(?:install|setup|deps|bootstrap)|"
+    r"scripts/install|\./install)\b"
+)
+
+
+def setup_steps(seq: dict, before: str) -> list[str]:
+    """Шаги подготовки, идущие в той же цепочке ДО примитива."""
+    out = []
+    for step in seq["steps"]:
+        if step == before:
+            break
+        if SETUP.search(step):
+            out.append(step)
+    return out
+
+
+def commands(sequences_: list[dict], repo: Path) -> dict[str, list[dict]]:
     by_kind: dict[str, list[dict]] = {}
     for seq in sequences_:
         for step in seq["steps"]:
-            kind = classify(step)
+            kind = classify(step) or _delegated(step, repo)
             if kind:
                 by_kind.setdefault(kind, []).append(
-                    {"cmd": step, "source": seq["source"], "job": seq["name"]})
+                    {"cmd": step, "source": seq["source"], "job": seq["name"],
+                     "setup": setup_steps(seq, step)})
     return by_kind
 
 
@@ -251,7 +321,7 @@ TITLES = {
 def propose(repo: Path) -> dict:
     files = git(repo, "ls-files").splitlines()
     seqs = sequences(repo, files)
-    by_kind = commands(seqs)
+    by_kind = commands(seqs, repo)
     docs, doc_text = read_docs(repo, files)
     generated = generated_files(repo, files)
     gates = [f for f in files
@@ -268,7 +338,8 @@ def propose(repo: Path) -> dict:
             "skill": f"{kind}",
             "title": TITLES.get(kind, kind),
             "status": "документирован" if covered else "ОТСУТСТВУЕТ",
-            "commands": [{"cmd": u["cmd"][:120], "source": u["source"]} for u in uniq[:5]],
+            "commands": [{"cmd": u["cmd"][:120], "source": u["source"],
+                          "setup": u.get("setup", [])} for u in uniq[:5]],
         })
 
     for seq in seqs:
@@ -333,6 +404,8 @@ def main() -> int:
         mark = "✗" if p["status"] == "ОТСУТСТВУЕТ" else "✓"
         print(f"{mark} {p['skill']:24} {p['title']}")
         for c in p["commands"][:4]:
+            for prep in c.get("setup", [])[:3]:
+                print(f"      [сначала] {prep[:66]}")
             print(f"      {c['cmd'][:76]}")
             print(f"          ← {c['source']}")
         print()
