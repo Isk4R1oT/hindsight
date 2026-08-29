@@ -163,7 +163,10 @@ def _workflow_steps(text: str) -> list[tuple[str, list[str]]]:
             continue
         run = re.match(r"^(\s*)-?\s*run:\s*(\|[-+]?|>[-+]?)?\s*(.*)$", line)
         if run and jobs:
-            indent, block, inline = run.group(1), run.group(2), run.group(3).strip()
+            indent, block = run.group(1), run.group(2)
+            # YAML-кавычки вокруг команды: `run: "scripts/test"` —
+            # в скилл они попадать не должны, так их не выполнить.
+            inline = run.group(3).strip().strip("\"'")
             if block:
                 # `run: |` — команда лежит в следующих строках с бо́льшим отступом.
                 # Без этой ветки в шаги попадал сам символ `|`.
@@ -308,6 +311,72 @@ def generated_files(repo: Path, files: list[str]) -> list[str]:
     return out
 
 
+# Артефакты, которые правит не человек, а команда. Правка руками не даёт
+# ошибку компиляции — она даёт падение теста, не связанного с правкой,
+# и агент уходит разбираться не туда. У assay это стоило 23 вызовов.
+ARTIFACT_PATTERNS = [
+    ("lock-файлы", re.compile(r"\.lock$|\.lockb$")),
+    ("снапшоты", re.compile(r"__snapshots__/|/snapshots?/|\.snap$|\.ambr$|\.approved\.")),
+    ("golden-файлы", re.compile(r"\.golden$|/golden/|/expected/")),
+]
+
+# Команда, которая их перегенерирует.
+REGEN = re.compile(
+    r"(?i)(--snapshot-update|--update-snapshots|-u\b|insta\s+(?:review|accept)|"
+    r"cargo\s+insta|--force-regen|--regenerate|\bfreeze\b|\bbless\b|"
+    r"uv\s+lock|poetry\s+lock|cargo\s+update|npm\s+install\s+--package-lock-only)"
+)
+
+
+def guarded_artifacts(repo: Path, files: list[str], seqs: list[dict]) -> list[dict]:
+    """Артефакты, которые стережёт тест: правка руками ломает не то, что правил.
+
+    Связь ищется механически: тестовый файл, который ЧИТАЕТ артефакт, и есть
+    сторож. У assay это `tests/unit/test_step_f_flow.py`, читающий
+    METHODOLOGY.lock, — правка захешированного модуля роняет именно его.
+    """
+    tests = [f for f in files
+             if (re.search(r"(^|/)(tests?|spec|__tests__)/", f)
+                 or re.search(r"(_test|\.test|_spec)\.[a-z]+$", f))
+             and f.endswith((".py", ".rs", ".ts", ".js", ".go"))]
+    out = []
+    for label, pattern in ARTIFACT_PATTERNS:
+        matched = [f for f in files if pattern.search(f)]
+        if not matched:
+            continue
+        by_name = {Path(f).name: f for f in matched[:300]}
+        guards, referenced = [], []
+        for t in tests[:400]:
+            path = repo / t
+            if not path.is_file():
+                continue
+            try:
+                body = path.read_text(errors="ignore")[:20000]
+            except OSError:
+                continue
+            hits = [full for name, full in by_name.items() if name in body]
+            if hits:
+                guards.append(t)
+                referenced += hits
+            if len(guards) >= 3:
+                break
+        regen = []
+        for seq in seqs:
+            for step in seq["steps"]:
+                if REGEN.search(step):
+                    regen.append(step[:90])
+        if guards or regen:
+            out.append({
+                # Пример берётся из того, что СТОРОЖ реально читает: иначе
+                # наверх всплывает случайный .lock, не имеющий отношения к правилу.
+                "class": label, "count": len(matched),
+                "example": referenced[0] if referenced else matched[0],
+                "guards": guards[:3],
+                "regen": sorted(set(regen))[:3],
+            })
+    return out
+
+
 TITLES = {
     "tests": "как прогонять тесты",
     "lint": "как линтовать",
@@ -360,6 +429,17 @@ def propose(repo: Path) -> dict:
             "commands": [{"cmd": g, "source": "заголовок файла"} for g in generated[:8]],
         })
 
+    for art in guarded_artifacts(repo, files, seqs):
+        proposals.append({
+            "skill": f"artifact:{art['class']}",
+            "title": (f"{art['count']} файлов — правит команда, не человек"
+                      + (f"; сторож: {art['guards'][0]}" if art["guards"] else "")),
+            "status": "ОТСУТСТВУЕТ" if not any(
+                Path(art["example"]).name in doc_text for _ in [0]) else "документирован",
+            "commands": ([{"cmd": c, "source": "перегенерация"} for c in art["regen"]]
+                         or [{"cmd": art["example"], "source": "пример файла"}]),
+        })
+
     if gates:
         proposals.append({
             "skill": "commit-gates",
@@ -376,10 +456,82 @@ def propose(repo: Path) -> dict:
     }
 
 
+def as_skill(report: dict, repo: Path) -> str:
+    """Отчёт -> тело SKILL.md.
+
+    Несёт ВХОД С ОБВЯЗКОЙ, а не голую команду: замер на восьми репозиториях
+    показал, что три самых дорогих прогона сгорели на установке зависимостей,
+    которую канонический вход выполняет сам.
+    """
+    prim = {p["skill"]: p for p in report["proposals"]}
+    lines = [
+        "---",
+        f"description: How to operate the {repo.name} repository — the exact "
+        f"commands for tests, lint, types and build, what blocks a commit, and "
+        f"which files are generated. Use before running anything in this repo.",
+        "---",
+        "",
+        f"# Как работать в {repo.name}",
+        "",
+    ]
+
+    order = [("tests", "Тесты"), ("lint", "Линт"), ("types", "Типы"),
+             ("build", "Сборка"), ("deploy", "Деплой"), ("migrate", "Миграции")]
+    for key, title in order:
+        p = prim.get(key)
+        if not p:
+            continue
+        # Вариант С ОБВЯЗКОЙ важнее первого попавшегося: голая команда без
+        # установки зависимостей — ровно тот случай, который стоил десяти минут.
+        with_setup = [c for c in p["commands"] if c.get("setup")]
+        pool = with_setup or p["commands"]
+        cmd = min(pool, key=lambda c: len(c["cmd"]))
+        lines.append(f"## {title}")
+        lines.append("")
+        lines.append("```bash")
+        for prep in cmd.get("setup", [])[:3]:
+            lines.append(prep)
+        lines.append(cmd["cmd"])
+        lines.append("```")
+        lines.append("")
+        lines.append(f"Источник: `{cmd['source']}`")
+        lines.append("")
+
+    gates = prim.get("commit-gates")
+    if gates:
+        lines += ["## Что заблокирует коммит", ""]
+        lines += [f"- `{c['cmd']}`" for c in gates["commands"][:5]]
+        lines += [""]
+
+    gen = prim.get("generated-files")
+    if gen:
+        lines += ["## Не править руками — файлы сгенерированы", ""]
+        lines += [f"- `{c['cmd']}`" for c in gen["commands"][:6]]
+        lines += [""]
+
+    for key, p in prim.items():
+        if not key.startswith("artifact:"):
+            continue
+        lines += [f"## {p['title']}", ""]
+        for c in p["commands"][:3]:
+            lines.append(f"- `{c['cmd']}`  ({c['source']})")
+        lines += [""]
+
+    if report["contradictions"]:
+        lines += ["## Документ расходится с репозиторием", ""]
+        for c in report["contradictions"][:5]:
+            lines.append(f"- `{c['where']}` ссылается на `{c['ref']}` — файла нет")
+        lines += [""]
+
+    return "\n".join(lines)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--repo", default=".")
+    ap.add_argument("--as-skill", action="store_true",
+                    help="вывести готовое тело SKILL.md")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
 
@@ -389,6 +541,9 @@ def main() -> int:
         return 2
 
     report = propose(repo)
+    if args.as_skill:
+        print(as_skill(report, repo))
+        return 0
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0
